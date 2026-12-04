@@ -47,6 +47,181 @@ programs() {
   printf ']}\n'
 }
 
+# BEGIN inventory emitter (identical in every adapter of this repository; see conformance/)
+# emit_report reads records on stdin and prints one inventory report
+# (docs/adr-inventory.md in webong/ext). Fields are separated by a tab;
+# lists inside a field (attributes, programs) by the unit separator \037.
+#   S id kind location state reason observed_at   a scope
+#   I scope id kind package version source requested attributes programs
+#   P scope                                       the scan missed something
+# attributes are key=value; the values true and false become JSON booleans.
+# It enforces the contract's bounds: anything over one is left out and its
+# scope becomes partial. A record with an empty or over-long field, or a
+# control character, is left out the same way.
+emit_report() {
+  LC_ALL=C awk -F '\t' '
+    function ok(v) { return v != "" && length(v) <= 1024 && v !~ /[\001-\037\177]/ }
+    function q(v) { gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\"" }
+    function miss(s) { if (s in state && state[s] == "complete") state[s] = "partial" }
+    $1 == "S" {
+      if (nscopes >= 64 || !ok($2) || ($2 in state)) next
+      if ($4 != "" && (length($4) > 1024 || $4 ~ /[\001-\037\177]/)) $4 = ""
+      order[++nscopes] = $2; kind[$2] = $3; loc[$2] = $4; state[$2] = $5; reason[$2] = $6; at[$2] = $7
+      next
+    }
+    $1 == "P" { miss($2); next }
+    $1 == "I" {
+      s = $2
+      if (!(s in state) || (state[s] != "complete" && state[s] != "partial")) next
+      if (!ok($3) || !ok($4) || !ok($5) || ($6 != "" && !ok($6)) || ($7 != "" && !ok($7)) || NF > 10) { miss(s); next }
+      if ((s SUBSEP $3) in seen) next
+      if (ninst >= 20000) { miss(s); next }
+      r = "{\"id\":" q($3) ",\"scope\":" q(s) ",\"kind\":" q($4) ",\"package\":" q($5)
+      if ($6 != "") r = r ",\"version\":" q($6)
+      if ($7 != "" || $8 == "true" || $8 == "false") {
+        p = ""
+        if ($7 != "") p = "\"source\":" q($7)
+        if ($8 == "true" || $8 == "false") p = p (p == "" ? "" : ",") "\"requested\":" $8
+        r = r ",\"provenance\":{" p "}"
+      }
+      if ($10 != "") {
+        n = split($10, list, "\037"); ps = ""; np = 0; delete given
+        for (i = 1; i <= n; i++) {
+          v = list[i]
+          if (v == "" || (v in given)) continue
+          if (!ok(v) || substr(v, 1, 1) != "/") { miss(s); continue }
+          if (np >= 256) { miss(s); break }
+          given[v] = 1; np++; ps = ps (ps == "" ? "" : ",") q(v)
+        }
+        if (ps != "") r = r ",\"programs\":[" ps "]"
+      }
+      if ($9 != "") {
+        n = split($9, list, "\037"); as = ""; delete given
+        for (i = 1; i <= n; i++) {
+          e = index(list[i], "="); if (e < 2) continue
+          k = substr(list[i], 1, e - 1); v = substr(list[i], e + 1)
+          if (!ok(k) || (k in given) || length(v) > 1024 || v ~ /[\001-\037\177]/) continue
+          given[k] = 1
+          as = as (as == "" ? "" : ",") q(k) ":" (v == "true" || v == "false" ? v : q(v))
+        }
+        if (as != "") r = r ",\"attributes\":{" as "}"
+      }
+      r = r "}"
+      if (bytes + length(r) > 3900000) { miss(s); next }
+      seen[s SUBSEP $3] = 1; out[++ninst] = r; bytes += length(r) + 1
+      next
+    }
+    END {
+      printf "{\"version\":1,\"scopes\":["
+      for (i = 1; i <= nscopes; i++) {
+        s = order[i]
+        printf "%s{\"id\":%s,\"kind\":%s", (i > 1 ? "," : ""), q(s), q(kind[s])
+        if (loc[s] != "") printf ",\"location\":%s", q(loc[s])
+        printf ",\"coverage\":{\"state\":%s", q(state[s])
+        if (reason[s] != "") printf ",\"reason\":%s", q(reason[s])
+        printf "},\"observed_at\":%s}", q(at[s])
+      }
+      printf "],\"installations\":["
+      for (i = 1; i <= ninst; i++) printf "%s%s", (i > 1 ? "," : ""), out[i]
+      printf "],\"instances\":[]}\n"
+    }'
+}
+
+# us is the unit separator that joins the items of a list field.
+us=$(printf '\037')
+
+# now prints the time of an observation, in RFC 3339.
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# coverage_of DIR prints the coverage state and reason of a scope rooted at
+# DIR, separated by a tab, and fails when DIR does not exist.
+coverage_of() {
+  if [ ! -e "$1" ]; then return 1; fi
+  if readable "$1"; then printf 'complete\t'; else printf 'permission-denied\tpermission'; fi
+}
+readable() { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
+# late succeeds once the scan has run for 25 seconds, short of the contract's
+# 30: a scan stops there and marks what it did not finish partial.
+started=$(date +%s)
+late() { [ $(( $(date +%s) - started )) -ge 25 ]; }
+# END inventory emitter
+
+# inventory: one scope per prefix; its formulae from the Cellar and its casks
+# from the Caskroom. Each record's tap and whether it was requested come from
+# its install receipt. A formula that is keg-only or unlinked is listed too,
+# with linked false. brew itself never runs.
+inventory() {
+  {
+    found=
+    for prefix in $(prefixes); do
+      found=1
+      scope=$prefix
+      kind=system
+      case "$prefix" in "$HOME"/*) kind=user ;; esac
+      at=$(now)
+      denied=0; seen=0
+      for area in Cellar Caskroom; do
+        [ -e "$prefix/$area" ] || continue
+        seen=$((seen + 1))
+        case "$(coverage_of "$prefix/$area")" in permission-denied*) denied=$((denied + 1)) ;; esac
+      done
+      if [ "$seen" -gt 0 ] && [ "$denied" -eq "$seen" ]; then
+        printf 'S\t%s\t%s\t%s\tpermission-denied\tpermission\t%s\n' "$scope" "$kind" "$prefix" "$at"
+        continue
+      fi
+      printf 'S\t%s\t%s\t%s\tcomplete\t\t%s\n' "$scope" "$kind" "$prefix" "$at"
+      if [ "$denied" -gt 0 ]; then printf 'P\t%s\n' "$scope"; fi
+      for formula in "$prefix"/Cellar/*; do
+        [ -d "$formula" ] || continue
+        if late; then printf 'P\t%s\n' "$scope"; break; fi
+        name=${formula##*/}
+        chosen=; kegs=0
+        for keg in "$formula"/*; do
+          [ -d "$keg" ] || continue
+          kegs=$((kegs + 1))
+          if [ -n "$chosen" ] && [ "$prefix/opt/$name" -ef "$chosen" ]; then continue; fi
+          chosen=$keg
+        done
+        [ -n "$chosen" ] || continue
+        linked=false
+        if [ -L "$prefix/var/homebrew/linked/$name" ]; then linked=true; fi
+        programs=
+        for path in "$chosen"/bin/* "$chosen"/sbin/*; do
+          if [ -f "$path" ] && [ -x "$path" ]; then programs="$programs$path$us"; fi
+        done
+        printf 'K\t%s\t%s\t%s\t%s\tlinked=%s%skegs=%s\t%s\n' "$scope" "$name" "${chosen##*/}" "$chosen" "$linked" "$us" "$kegs" "$programs"
+      done
+      for cask in "$prefix"/Caskroom/*; do
+        [ -d "$cask" ] || continue
+        if late; then printf 'P\t%s\n' "$scope"; break; fi
+        chosen=
+        for version in "$cask"/*; do if [ -d "$version" ]; then chosen=$version; fi; done
+        printf 'C\t%s\t%s\t%s\t%s\n' "$scope" "${cask##*/}" "${chosen##*/}" "$cask/.metadata/INSTALL_RECEIPT.json"
+      done
+    done
+    if [ -z "$found" ]; then
+      printf 'S\tprefix\tsystem\t\tunsupported\ttool_missing\t%s\n' "$(now)"
+    fi
+  } | LC_ALL=C awk -F '\t' -v OFS='\t' '
+    # receipt FILE sets tap, requested and (for a cask) bins from an install receipt.
+    function receipt(file,   line, inbin, v) {
+      tap = ""; requested = ""; bins = ""; inbin = 0
+      while ((getline line < file) > 0) {
+        if (line ~ /"installed_on_request": *true/) requested = "true"
+        else if (line ~ /"installed_on_request": *false/) requested = "false"
+        else if (tap == "" && line ~ /"tap": *"/) { v = line; sub(/.*"tap": *"/, "", v); sub(/".*/, "", v); tap = v }
+        else if (line ~ /"binary": *\[/) inbin = 1
+        else if (inbin && line ~ /\]/) inbin = 0
+        else if (inbin && line ~ /^ *"\//) { v = line; sub(/^ *"/, "", v); sub(/",? *$/, "", v); bins = bins v "\037" }
+      }
+      close(file)
+    }
+    $1 == "K" { receipt($5 "/INSTALL_RECEIPT.json"); print "I", $2, "formula/" $3, "formula", $3, $4, tap, requested, $6, $7; next }
+    $1 == "C" { receipt($5); print "I", $2, "cask/" $3, "cask", $3, $4, tap, requested, "", bins; next }
+    { print }
+  ' | emit_report
+}
+
 have() { [ -n "$(prefixes)" ]; }
 
 case "$operation" in
@@ -62,6 +237,7 @@ case "$operation" in
     fi
     ;;
   programs) programs "$@" ;;
+  inventory) inventory ;;
   validate)
     selection=${1:-}
     { [ -z "$selection" ] || [ "$selection" = default ]; } && have || { printf 'homebrew: Homebrew is not installed\n' >&2; exit 1; }
@@ -74,7 +250,7 @@ case "$operation" in
   run)
     selection=
     if [ "$#" -gt 0 ] && [ "$1" != "--" ]; then selection=$1; shift; fi
-    [ "${1:-}" = "--" ] && shift
+    if [ "${1:-}" = "--" ]; then shift; fi
     brew=$(prefixes | head -n 1)
     [ -n "$brew" ] || { printf 'homebrew: Homebrew is not installed\n' >&2; exit 127; }
     exec "$brew/bin/brew" "$@"

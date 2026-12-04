@@ -67,6 +67,9 @@
           "name": "programs"
         },
         {
+          "name": "inventory"
+        },
+        {
           "name": "validate"
         },
         {

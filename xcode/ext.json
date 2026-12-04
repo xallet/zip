@@ -2,16 +2,38 @@
   "apiVersion": "ext.io/v1",
   "artifacts": [
     {
-      "name": "roots",
-      "path": "program_roots",
+      "name": "main",
+      "path": "ctx-xcode",
       "sha256": ""
+    },
+    {
+      "name": "main-windows",
+      "path": "ctx-xcode.ps1",
+      "sha256": ""
+    }
+  ],
+  "entrypoints": [
+    {
+      "name": "main",
+      "runtime": "argv",
+      "artifact": "main",
+      "protocols": [
+        "ext.adapter/2.0"
+      ]
+    },
+    {
+      "name": "main.windows",
+      "runtime": "argv",
+      "artifact": "main-windows",
+      "protocols": [
+        "ext.adapter/2.0"
+      ]
     }
   ],
   "metadata": {
     "ctx.adapter/v1": {
-      "description": "Xcode and Command Line Tools installer: reports the developer tools Apple's tools installed",
+      "description": "Xcode and Command Line Tools installer: reports the developer tools and simulator runtimes Apple's tools installed",
       "display_name": "Xcode",
-      "program_roots": "program_roots",
       "role": [
         "installer"
       ],
@@ -34,6 +56,18 @@
       "operations": [
         {
           "name": "programs"
+        },
+        {
+          "name": "inventory"
+        },
+        {
+          "name": "validate"
+        },
+        {
+          "name": "run"
+        },
+        {
+          "name": "doctor"
         }
       ]
     }

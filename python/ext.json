@@ -42,7 +42,8 @@
       ],
       "role": [
         "virtualizer",
-        "interpreter"
+        "interpreter",
+        "installer"
       ],
       "runtime": "computer",
       "selector_key": "python",
@@ -69,6 +70,9 @@
         },
         {
           "name": "observe"
+        },
+        {
+          "name": "inventory"
         },
         {
           "name": "validate"

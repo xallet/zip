@@ -1,0 +1,78 @@
+{
+  "apiVersion": "ext.io/v1",
+  "artifacts": [
+    {
+      "name": "main",
+      "path": "ctx-android",
+      "sha256": ""
+    },
+    {
+      "name": "main-windows",
+      "path": "ctx-android.ps1",
+      "sha256": ""
+    }
+  ],
+  "entrypoints": [
+    {
+      "name": "main",
+      "runtime": "argv",
+      "artifact": "main",
+      "protocols": [
+        "ext.adapter/2.0"
+      ]
+    },
+    {
+      "name": "main.windows",
+      "runtime": "argv",
+      "artifact": "main-windows",
+      "protocols": [
+        "ext.adapter/2.0"
+      ]
+    }
+  ],
+  "metadata": {
+    "ctx.adapter/v1": {
+      "description": "Android SDK installer: reports the packages the SDK manager installed",
+      "display_name": "Android SDK",
+      "role": [
+        "installer"
+      ],
+      "runtime": "computer",
+      "selectable": false,
+      "surfaces": [
+        "shell"
+      ]
+    }
+  },
+  "kind": "package",
+  "identity": {
+    "id": "android",
+    "revision": ""
+  },
+  "contracts": [
+    {
+      "name": "ext.adapter",
+      "version": "2.0",
+      "operations": [
+        {
+          "name": "list"
+        },
+        {
+          "name": "observe"
+        },
+        {
+          "name": "inventory"
+        },
+        {
+          "name": "validate"
+        },
+        {
+          "name": "run"
+        },
+        {
+          "name": "doctor"
+        }
+      ]
+    }
+  ]
+}
