@@ -1,0 +1,257 @@
+#!/bin/sh
+# Xcode and Command Line Tools installer: reports the developer tools Apple's
+# installers put on a Mac, and what Xcode has installed (inventory).
+set -eu
+
+operation=${1:-}
+[ "$#" -gt 0 ] && shift
+
+# BEGIN inventory emitter (identical in every adapter of this repository; see conformance/)
+# emit_report reads records on stdin and prints one inventory report
+# (docs/adr-inventory.md in webong/ext). Fields are separated by a tab;
+# lists inside a field (attributes, programs) by the unit separator \037.
+#   S id kind location state reason observed_at   a scope
+#   I scope id kind package version source requested attributes programs
+#   P scope                                       the scan missed something
+# attributes are key=value; the values true and false become JSON booleans.
+# It enforces the contract's bounds: anything over one is left out and its
+# scope becomes partial. A record with an empty or over-long field, or a
+# control character, is left out the same way.
+emit_report() {
+  LC_ALL=C awk -F '\t' '
+    function ok(v) { return v != "" && length(v) <= 1024 && v !~ /[\001-\037\177]/ }
+    function q(v) { gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\"" }
+    function miss(s) { if (s in state && state[s] == "complete") state[s] = "partial" }
+    $1 == "S" {
+      if (nscopes >= 64 || !ok($2) || ($2 in state)) next
+      if ($4 != "" && (length($4) > 1024 || $4 ~ /[\001-\037\177]/)) $4 = ""
+      order[++nscopes] = $2; kind[$2] = $3; loc[$2] = $4; state[$2] = $5; reason[$2] = $6; at[$2] = $7
+      next
+    }
+    $1 == "P" { miss($2); next }
+    $1 == "I" {
+      s = $2
+      if (!(s in state) || (state[s] != "complete" && state[s] != "partial")) next
+      if (!ok($3) || !ok($4) || !ok($5) || ($6 != "" && !ok($6)) || ($7 != "" && !ok($7)) || NF > 10) { miss(s); next }
+      if ((s SUBSEP $3) in seen) next
+      if (ninst >= 20000) { miss(s); next }
+      r = "{\"id\":" q($3) ",\"scope\":" q(s) ",\"kind\":" q($4) ",\"package\":" q($5)
+      if ($6 != "") r = r ",\"version\":" q($6)
+      if ($7 != "" || $8 == "true" || $8 == "false") {
+        p = ""
+        if ($7 != "") p = "\"source\":" q($7)
+        if ($8 == "true" || $8 == "false") p = p (p == "" ? "" : ",") "\"requested\":" $8
+        r = r ",\"provenance\":{" p "}"
+      }
+      if ($10 != "") {
+        n = split($10, list, "\037"); ps = ""; np = 0; delete given
+        for (i = 1; i <= n; i++) {
+          v = list[i]
+          if (v == "" || (v in given)) continue
+          if (!ok(v) || substr(v, 1, 1) != "/") { miss(s); continue }
+          if (np >= 256) { miss(s); break }
+          given[v] = 1; np++; ps = ps (ps == "" ? "" : ",") q(v)
+        }
+        if (ps != "") r = r ",\"programs\":[" ps "]"
+      }
+      if ($9 != "") {
+        n = split($9, list, "\037"); as = ""; delete given
+        for (i = 1; i <= n; i++) {
+          e = index(list[i], "="); if (e < 2) continue
+          k = substr(list[i], 1, e - 1); v = substr(list[i], e + 1)
+          if (!ok(k) || (k in given) || length(v) > 1024 || v ~ /[\001-\037\177]/) continue
+          given[k] = 1
+          as = as (as == "" ? "" : ",") q(k) ":" (v == "true" || v == "false" ? v : q(v))
+        }
+        if (as != "") r = r ",\"attributes\":{" as "}"
+      }
+      r = r "}"
+      if (bytes + length(r) > 3900000) { miss(s); next }
+      seen[s SUBSEP $3] = 1; out[++ninst] = r; bytes += length(r) + 1
+      next
+    }
+    END {
+      printf "{\"version\":1,\"scopes\":["
+      for (i = 1; i <= nscopes; i++) {
+        s = order[i]
+        printf "%s{\"id\":%s,\"kind\":%s", (i > 1 ? "," : ""), q(s), q(kind[s])
+        if (loc[s] != "") printf ",\"location\":%s", q(loc[s])
+        printf ",\"coverage\":{\"state\":%s", q(state[s])
+        if (reason[s] != "") printf ",\"reason\":%s", q(reason[s])
+        printf "},\"observed_at\":%s}", q(at[s])
+      }
+      printf "],\"installations\":["
+      for (i = 1; i <= ninst; i++) printf "%s%s", (i > 1 ? "," : ""), out[i]
+      printf "],\"instances\":[]}\n"
+    }'
+}
+
+# us is the unit separator that joins the items of a list field.
+us=$(printf '\037')
+
+# now prints the time of an observation, in RFC 3339.
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# coverage_of DIR prints the coverage state and reason of a scope rooted at
+# DIR, separated by a tab, and fails when DIR does not exist.
+coverage_of() {
+  if [ ! -e "$1" ]; then return 1; fi
+  if readable "$1"; then printf 'complete\t'; else printf 'permission-denied\tpermission'; fi
+}
+readable() { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
+# late succeeds once the scan has run for 25 seconds, short of the contract's
+# 30: a scan stops there and marks what it did not finish partial.
+started=$(date +%s)
+late() { [ $(( $(date +%s) - started )) -ge 25 ]; }
+# END inventory emitter
+
+# plist_value FILE KEY prints one value of a property list, or nothing.
+plist_value() { [ -r "$1" ] && plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
+
+developer_roots() {
+  for app in /Applications/Xcode*.app; do
+    if [ -d "$app/Contents/Developer" ]; then printf '%s\n' "$app/Contents/Developer"; fi
+  done
+  if [ -d /Library/Developer/CommandLineTools ]; then printf '%s\n' /Library/Developer/CommandLineTools; fi
+  return 0
+}
+
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# programs NAME...: the tools Apple's installers put in each Xcode and in the
+# Command Line Tools, where the declarative adapter used to have CTX look.
+programs() {
+  printf '{"version":1,"programs":['
+  developer_roots | {
+    separator=
+    while IFS= read -r root; do
+      case "$root" in
+        /Library/Developer/CommandLineTools) toolchain=command-line-tools; version=$(pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null | sed -n 's/^version: //p') ;;
+        *) toolchain=xcode; version=$(plist_value "${root%/Developer}/Info.plist" CFBundleShortVersionString) ;;
+      esac
+      for name in "$@"; do
+        case "$name" in ''|*[!A-Za-z0-9._+-]*) continue ;; esac
+        path=$root/usr/bin/$name
+        [ -f "$path" ] && [ -x "$path" ] || continue
+        printf '%s{"name":"%s","path":"%s","version":"%s","attributes":{"toolchain":"%s"}}' \
+          "$separator" "$(json_escape "$name")" "$(json_escape "$path")" "$(json_escape "$version")" "$toolchain"
+        separator=,
+      done
+    done
+  }
+  printf ']}\n'
+}
+
+# runtime_record SCOPE BUNDLE prints the installation of a simulator runtime
+# bundle that is on disk.
+runtime_record() {
+  identifier=$(plist_value "$2/Contents/Info.plist" CFBundleIdentifier)
+  build=$(plist_value "$2/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist" ProductBuildVersion)
+  version=$(plist_value "$2/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist" ProductVersion)
+  [ -n "$version" ] || version=$(plist_value "$2/Contents/Resources/profile.plist" defaultVersionString)
+  [ -n "$identifier" ] || { printf 'P\t%s\n' "$1"; return 0; }
+  printf 'I\t%s\truntime/%s/%s\truntime\t%s\t%s\t\t\tbuild=%s%smounted=true%sbundle=%s\t\n' \
+    "$1" "$identifier" "${build:-unknown}" "$identifier" "$version" "$build" "$us" "$us" "$2"
+}
+
+# inventory: the Xcode applications, the Command Line Tools, and the simulator
+# runtimes, each a system scope. Nothing here runs xcodebuild or simctl.
+inventory() {
+  {
+    if [ "$(uname -s)" != Darwin ]; then
+      printf 'S\t/Applications\tsystem\t/Applications\tunsupported\tunsupported\t%s\n' "$(now)"
+      exit 0
+    fi
+    selected=$(xcode-select -p 2>/dev/null || true)
+
+    scope=/Applications
+    printf 'S\t%s\tsystem\t%s\t%s\t%s\n' "$scope" "$scope" "$(coverage_of "$scope")" "$(now)"
+    for app in /Applications/Xcode*.app; do
+      [ -d "$app" ] || continue
+      info=$app/Contents/Info.plist
+      [ -r "$info" ] || { printf 'P\t%s\n' "$scope"; continue; }
+      version=$(plist_value "$info" CFBundleShortVersionString)
+      build=$(plist_value "$app/Contents/version.plist" ProductBuildVersion)
+      bundle=$(plist_value "$info" CFBundleIdentifier)
+      is_selected=false
+      if [ "$selected" = "$app/Contents/Developer" ]; then is_selected=true; fi
+      programs=
+      for path in "$app"/Contents/Developer/usr/bin/*; do
+        if [ -f "$path" ] && [ -x "$path" ]; then programs="$programs$path$us"; fi
+      done
+      printf 'I\t%s\txcode/%s\tapplication\t%s\t%s\t\t\tbuild=%s%sselected=%s\t%s\n' \
+        "$scope" "${app##*/}" "${bundle:-com.apple.dt.Xcode}" "$version" "$build" "$us" "$is_selected" "$programs"
+    done
+
+    clt=/Library/Developer/CommandLineTools
+    if [ -d "$clt" ]; then
+      printf 'S\t%s\tsystem\t%s\t%s\t%s\n' "$clt" "$clt" "$(coverage_of "$clt")" "$(now)"
+      version=$(pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null | sed -n 's/^version: //p')
+      is_selected=false
+      if [ "$selected" = "$clt" ]; then is_selected=true; fi
+      programs=
+      for path in "$clt"/usr/bin/*; do
+        if [ -f "$path" ] && [ -x "$path" ]; then programs="$programs$path$us"; fi
+      done
+      printf 'I\t%s\tcommand-line-tools\ttoolchain\tcom.apple.pkg.CLTools_Executables\t%s\t\t\tselected=%s\t%s\n' \
+        "$clt" "$version" "$is_selected" "$programs"
+    fi
+
+    sim=/Library/Developer/CoreSimulator
+    if [ -d "$sim" ]; then
+      printf 'S\t%s\tsystem\t%s\t%s\t%s\n' "$sim" "$sim" "$(coverage_of "$sim")" "$(now)"
+      # Runtimes on disk: mounted runtime images, then runtimes installed as
+      # bundles and those inside older Xcode applications.
+      for bundle in "$sim"/Volumes/*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime \
+                    "$sim"/Profiles/Runtimes/*.simruntime \
+                    /Applications/Xcode*.app/Contents/Developer/Platforms/*.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime; do
+        [ -d "$bundle" ] || continue
+        runtime_record "$sim" "$bundle"
+      done
+      # Runtime images CoreSimulator knows but has not mounted.
+      images=$sim/Images/images.plist
+      if [ -e "$images" ]; then
+        if [ -r "$images" ]; then
+          count=$(plist_value "$images" images)
+          i=0
+          while [ "$i" -lt "${count:-0}" ]; do
+            identifier=$(plist_value "$images" "images.$i.runtimeInfo.bundleIdentifier")
+            build=$(plist_value "$images" "images.$i.runtimeInfo.build")
+            i=$((i + 1))
+            [ -n "$identifier" ] && [ -n "$build" ] || continue
+            # iOS-18-3 → 18.3
+            version=$(printf '%s' "${identifier##*.}" | sed -n 's/^[A-Za-z]*-\([0-9][0-9-]*\)$/\1/p' | tr - .)
+            printf 'I\t%s\truntime/%s/%s\truntime\t%s\t%s\t\t\tbuild=%s%smounted=false\t\n' \
+              "$sim" "$identifier" "$build" "$identifier" "$version" "$build" "$us"
+          done
+        else
+          printf 'P\t%s\n' "$sim"
+        fi
+      fi
+    fi
+  } | emit_report
+}
+
+have() { [ -n "$(developer_roots)" ]; }
+
+case "$operation" in
+  programs) programs "$@" ;;
+  inventory) inventory ;;
+  validate)
+    selection=${1:-}
+    { [ -z "$selection" ] || [ "$selection" = default ]; } && have || { printf 'xcode: neither Xcode nor the Command Line Tools is installed\n' >&2; exit 1; }
+    ;;
+  doctor)
+    have || { printf 'xcode: neither Xcode nor the Command Line Tools is installed\n' >&2; exit 127; }
+    xcode-select -p
+    ;;
+  run)
+    if [ "$#" -gt 0 ] && [ "$1" != "--" ]; then shift; fi
+    if [ "${1:-}" = "--" ]; then shift; fi
+    have || { printf 'xcode: neither Xcode nor the Command Line Tools is installed\n' >&2; exit 127; }
+    exec xcrun "$@"
+    ;;
+  *) exit 2 ;;
+esac

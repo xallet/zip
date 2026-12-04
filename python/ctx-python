@@ -8,6 +8,298 @@ json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
+# BEGIN inventory emitter (identical in every adapter of this repository; see conformance/)
+# emit_report reads records on stdin and prints one inventory report
+# (docs/adr-inventory.md in webong/ext). Fields are separated by a tab;
+# lists inside a field (attributes, programs) by the unit separator \037.
+#   S id kind location state reason observed_at   a scope
+#   I scope id kind package version source requested attributes programs
+#   P scope                                       the scan missed something
+# attributes are key=value; the values true and false become JSON booleans.
+# It enforces the contract's bounds: anything over one is left out and its
+# scope becomes partial. A record with an empty or over-long field, or a
+# control character, is left out the same way.
+emit_report() {
+  LC_ALL=C awk -F '\t' '
+    function ok(v) { return v != "" && length(v) <= 1024 && v !~ /[\001-\037\177]/ }
+    function q(v) { gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\"" }
+    function miss(s) { if (s in state && state[s] == "complete") state[s] = "partial" }
+    $1 == "S" {
+      if (nscopes >= 64 || !ok($2) || ($2 in state)) next
+      if ($4 != "" && (length($4) > 1024 || $4 ~ /[\001-\037\177]/)) $4 = ""
+      order[++nscopes] = $2; kind[$2] = $3; loc[$2] = $4; state[$2] = $5; reason[$2] = $6; at[$2] = $7
+      next
+    }
+    $1 == "P" { miss($2); next }
+    $1 == "I" {
+      s = $2
+      if (!(s in state) || (state[s] != "complete" && state[s] != "partial")) next
+      if (!ok($3) || !ok($4) || !ok($5) || ($6 != "" && !ok($6)) || ($7 != "" && !ok($7)) || NF > 10) { miss(s); next }
+      if ((s SUBSEP $3) in seen) next
+      if (ninst >= 20000) { miss(s); next }
+      r = "{\"id\":" q($3) ",\"scope\":" q(s) ",\"kind\":" q($4) ",\"package\":" q($5)
+      if ($6 != "") r = r ",\"version\":" q($6)
+      if ($7 != "" || $8 == "true" || $8 == "false") {
+        p = ""
+        if ($7 != "") p = "\"source\":" q($7)
+        if ($8 == "true" || $8 == "false") p = p (p == "" ? "" : ",") "\"requested\":" $8
+        r = r ",\"provenance\":{" p "}"
+      }
+      if ($10 != "") {
+        n = split($10, list, "\037"); ps = ""; np = 0; delete given
+        for (i = 1; i <= n; i++) {
+          v = list[i]
+          if (v == "" || (v in given)) continue
+          if (!ok(v) || substr(v, 1, 1) != "/") { miss(s); continue }
+          if (np >= 256) { miss(s); break }
+          given[v] = 1; np++; ps = ps (ps == "" ? "" : ",") q(v)
+        }
+        if (ps != "") r = r ",\"programs\":[" ps "]"
+      }
+      if ($9 != "") {
+        n = split($9, list, "\037"); as = ""; delete given
+        for (i = 1; i <= n; i++) {
+          e = index(list[i], "="); if (e < 2) continue
+          k = substr(list[i], 1, e - 1); v = substr(list[i], e + 1)
+          if (!ok(k) || (k in given) || length(v) > 1024 || v ~ /[\001-\037\177]/) continue
+          given[k] = 1
+          as = as (as == "" ? "" : ",") q(k) ":" (v == "true" || v == "false" ? v : q(v))
+        }
+        if (as != "") r = r ",\"attributes\":{" as "}"
+      }
+      r = r "}"
+      if (bytes + length(r) > 3900000) { miss(s); next }
+      seen[s SUBSEP $3] = 1; out[++ninst] = r; bytes += length(r) + 1
+      next
+    }
+    END {
+      printf "{\"version\":1,\"scopes\":["
+      for (i = 1; i <= nscopes; i++) {
+        s = order[i]
+        printf "%s{\"id\":%s,\"kind\":%s", (i > 1 ? "," : ""), q(s), q(kind[s])
+        if (loc[s] != "") printf ",\"location\":%s", q(loc[s])
+        printf ",\"coverage\":{\"state\":%s", q(state[s])
+        if (reason[s] != "") printf ",\"reason\":%s", q(reason[s])
+        printf "},\"observed_at\":%s}", q(at[s])
+      }
+      printf "],\"installations\":["
+      for (i = 1; i <= ninst; i++) printf "%s%s", (i > 1 ? "," : ""), out[i]
+      printf "],\"instances\":[]}\n"
+    }'
+}
+
+# us is the unit separator that joins the items of a list field.
+us=$(printf '\037')
+
+# now prints the time of an observation, in RFC 3339.
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# coverage_of DIR prints the coverage state and reason of a scope rooted at
+# DIR, separated by a tab, and fails when DIR does not exist.
+coverage_of() {
+  if [ ! -e "$1" ]; then return 1; fi
+  if readable "$1"; then printf 'complete\t'; else printf 'permission-denied\tpermission'; fi
+}
+readable() { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
+# late succeeds once the scan has run for 25 seconds, short of the contract's
+# 30: a scan stops there and marks what it did not finish partial.
+started=$(date +%s)
+late() { [ $(( $(date +%s) - started )) -ge 25 ]; }
+# END inventory emitter
+
+# shim_dir DIR succeeds for the directory CTX lives in, where command shims
+# point back at CTX and are not interpreters.
+shim_dir() {
+  for host in "${EXT_HOST_EXECUTABLE:-}" "${EXT_EXECUTABLE:-}" "$(command -v ctx 2>/dev/null || true)"; do
+    if [ -n "$host" ] && [ "$1" -ef "$(dirname "$host")" ]; then return 0; fi
+  done
+  return 1
+}
+
+# python_candidates prints the interpreters an inventory asks about, one per
+# line: those on PATH and those the common installers keep off it. Shim
+# directories (pyenv, asdf) are left out: the versions behind them are listed
+# directly. /usr/bin/python3 is only a stub until Xcode or the Command Line
+# Tools are installed, and running it then asks the user to install them, so
+# it is asked only when a developer directory exists.
+python_candidates() {
+  old_ifs=$IFS; IFS=:
+  for dir in $PATH; do
+    IFS=$old_ifs
+    case "$dir" in ''|*/shims|*/shims/*) continue ;; esac
+    if shim_dir "$dir"; then continue; fi
+    for path in "$dir"/python "$dir"/python3 "$dir"/python3.[0-9] "$dir"/python3.[0-9][0-9]; do
+      [ -f "$path" ] && [ -x "$path" ] || continue
+      if [ "$path" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then continue; fi
+      printf '%s\n' "$path"
+    done
+  done
+  IFS=$old_ifs
+  for path in /opt/homebrew/opt/python@*/bin/python3 /usr/local/opt/python@*/bin/python3 \
+              /home/linuxbrew/.linuxbrew/opt/python@*/bin/python3 \
+              /Library/Frameworks/Python.framework/Versions/*/bin/python3 \
+              "${PYENV_ROOT:-$HOME/.pyenv}"/versions/*/bin/python \
+              "$HOME"/.local/share/uv/python/*/bin/python3 \
+              "$HOME"/miniconda3/bin/python "$HOME"/anaconda3/bin/python "$HOME"/miniforge3/bin/python; do
+    if [ -f "$path" ] && [ -x "$path" ]; then printf '%s\n' "$path"; fi
+  done
+  return 0
+}
+
+# venv_candidates prints the virtual environments an inventory knows of: the
+# active one, and those that virtualenvwrapper, pyenv-virtualenv, pipx, uv,
+# Poetry and conda keep in their own directories.
+venv_candidates() {
+  for dir in "${VIRTUAL_ENV:-}" "${CONDA_PREFIX:-}" \
+             "${WORKON_HOME:-$HOME/.virtualenvs}"/* \
+             "${PYENV_ROOT:-$HOME/.pyenv}"/versions/*/envs/* \
+             "${PIPX_HOME:-$HOME/.local/pipx}"/venvs/* "$HOME"/.local/share/pipx/venvs/* \
+             "$HOME"/.local/share/uv/tools/* \
+             "$HOME"/Library/Caches/pypoetry/virtualenvs/* "$HOME"/.cache/pypoetry/virtualenvs/* \
+             "$HOME"/miniconda3/envs/* "$HOME"/anaconda3/envs/* "$HOME"/miniforge3/envs/* "$HOME"/.conda/envs/*; do
+    [ -n "$dir" ] && [ -d "$dir" ] || continue
+    for site in "$dir"/lib/python*/site-packages "$dir"/Lib/site-packages; do
+      if [ -d "$site" ]; then printf '%s\n' "$dir"; break; fi
+    done
+  done
+  return 0
+}
+
+# canonical DIR prints DIR with its symbolic links resolved.
+canonical() { (cd "$1" 2>/dev/null && pwd -P); }
+
+# scope_kind DIR: user under the home directory, system elsewhere.
+scope_kind() { case "$1" in "$HOME"/*) printf user ;; *) printf system ;; esac; }
+
+# site_scope ID KIND SITE...: a scope and the distributions in its site
+# directories.
+site_scope() {
+  id=$1; kind=$2; shift 2
+  if ! readable "$1"; then
+    printf 'S\t%s\t%s\t%s\tpermission-denied\tpermission\t%s\n' "$id" "$kind" "$id" "$(now)"
+    return 0
+  fi
+  printf 'S\t%s\t%s\t%s\tcomplete\t\t%s\n' "$id" "$kind" "$id" "$(now)"
+  for site in "$@"; do
+    if ! readable "$site"; then printf 'P\t%s\n' "$id"; continue; fi
+    for dist in "$site"/*.dist-info "$site"/*.egg-info; do
+      if [ -d "$dist" ]; then printf 'D\t%s\t%s\t%s\n' "$id" "$dist" "$site"; fi
+    done
+  done
+}
+
+# installed_inventory (the inventory operation; inventory below lists
+# interpreters for selection): each interpreter's site directory, each user site directory and
+# each known virtual environment is a scope; its distributions come from its
+# *.dist-info (and older *.egg-info) directories. Interpreters run only to say where their site
+# directories are (isolated, without site), and pip never runs.
+installed_inventory() {
+  {
+    sites='
+'
+    found=
+    for python in $(python_candidates | tr ' ' '\001'); do
+      python=$(printf '%s' "$python" | tr '\001' ' ')
+      if late; then break; fi
+      info=$("$python" -I -S -c 'import sys, sysconfig, site
+p = sysconfig.get_paths()
+print(sys.prefix != getattr(sys, "base_prefix", sys.prefix))
+print("%d.%d.%d" % sys.version_info[:3])
+print(p["purelib"]); print(p["platlib"])
+print(site.getusersitepackages() if hasattr(site, "getusersitepackages") else "")' 2>/dev/null) || continue
+      found=1
+      is_venv=$(printf '%s\n' "$info" | sed -n 1p)
+      purelib=$(printf '%s\n' "$info" | sed -n 3p)
+      platlib=$(printf '%s\n' "$info" | sed -n 4p)
+      usersite=$(printf '%s\n' "$info" | sed -n 5p)
+      [ "$is_venv" = False ] || continue
+      for site in "$purelib" "$platlib" "$usersite"; do
+        [ -n "$site" ] && [ -d "$site" ] || continue
+        site=$(canonical "$site") || continue
+        case "$sites" in *"
+$site
+"*) continue ;; esac
+        sites="$sites$site
+"
+        if [ "$site" = "$(canonical "$usersite" || true)" ]; then kind=user; else kind=$(scope_kind "$site"); fi
+        site_scope "$site" "$kind" "$site"
+      done
+    done
+    for venv in $(venv_candidates | tr ' ' '\001'); do
+      venv=$(printf '%s' "$venv" | tr '\001' ' ')
+      venv=$(canonical "$venv") || continue
+      case "$sites" in *"
+$venv
+"*) continue ;; esac
+      sites="$sites$venv
+"
+      found=1
+      if late; then break; fi
+      set --
+      for site in "$venv"/lib/python*/site-packages "$venv"/Lib/site-packages; do
+        if [ -d "$site" ]; then set -- "$@" "$site"; fi
+      done
+      [ "$#" -gt 0 ] || continue
+      site_scope "$venv" environment "$@"
+    done
+    if [ -z "$found" ]; then
+      printf 'S\tpython\tsystem\t\tunsupported\ttool_missing\t%s\n' "$(now)"
+    fi
+  } | LC_ALL=C awk -F '\t' -v OFS='\t' '
+    # resolve SITE RELATIVE: an absolute path for a RECORD entry, which is
+    # relative to the site directory.
+    function resolve(site, rel,   n, parts, m, rest, i, out) {
+      n = split(site, parts, "/")
+      m = split(rel, rest, "/")
+      for (i = 1; i <= m; i++) {
+        if (rest[i] == "..") { if (n > 1) n-- }
+        else if (rest[i] != "." && rest[i] != "") parts[++n] = rest[i]
+      }
+      out = ""
+      for (i = 2; i <= n; i++) out = out "/" parts[i]
+      return out
+    }
+    $1 == "D" {
+      dist = $3; site = $4; name = ""; version = ""
+      egg = dist ~ /\.egg-info$/
+      metadata = dist (egg ? "/PKG-INFO" : "/METADATA")
+      while ((getline line < metadata) > 0) {
+        sub(/\r$/, "", line)
+        if (line == "") break
+        if (name == "" && line ~ /^Name: /) name = substr(line, 7)
+        else if (version == "" && line ~ /^Version: /) version = substr(line, 10)
+      }
+      close(metadata)
+      if (name == "") {
+        # No metadata: the directory is name-version[-pyX.Y].dist-info.
+        base = dist; sub(/.*\//, "", base); sub(/\.(dist|egg)-info$/, "", base); sub(/-py[0-9.]+$/, "", base)
+        i = index(base, "-"); if (i < 2) next
+        name = substr(base, 1, i - 1); version = substr(base, i + 1)
+      }
+      id = tolower(name); gsub(/[-_.]+/, "-", id)
+      # REQUESTED marks a distribution someone asked for; an egg says nothing.
+      requested = egg ? "" : ((getline line < (dist "/REQUESTED")) >= 0) ? "true" : "false"
+      close(dist "/REQUESTED")
+      installer = ""
+      if ((getline line < (dist "/INSTALLER")) > 0) { sub(/\r$/, "", line); installer = line }
+      close(dist "/INSTALLER")
+      programs = ""
+      record = dist (egg ? "/installed-files.txt" : "/RECORD")
+      while ((getline line < record) > 0) {
+        if (line !~ /^\.\.\// && line !~ /^"\.\.\//) continue
+        sub(/^"/, "", line); sub(/"?,.*/, "", line)
+        if (line !~ /\/(bin|Scripts)\/[^\/]+$/) continue
+        programs = programs resolve(egg ? dist : site, line) "\037"  # installed-files.txt is relative to the egg
+      }
+      close(record)
+      attrs = installer != "" ? "installer=" installer : ""
+      print "I", $2, id, "distribution", name, version, "", requested, attrs, programs
+      next
+    }
+    { print }
+  ' | emit_report
+}
+
 real_python() {
   if [ -n "${EXT_ADAPTER_REAL_COMMAND:-}" ] && [ -x "$EXT_ADAPTER_REAL_COMMAND" ]; then
     printf '%s\n' "$EXT_ADAPTER_REAL_COMMAND"
@@ -113,6 +405,7 @@ hint() {
 }
 
 case "$operation" in
+  inventory) installed_inventory ;;
   list)
     inventory | awk -F '\t' 'NF >= 4 && !seen[$1]++ { print $1 }'
     ;;

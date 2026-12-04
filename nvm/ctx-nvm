@@ -1,0 +1,251 @@
+#!/bin/sh
+# Node Version Manager installer: reports the Node.js versions nvm installed
+# (programs) and everything nvm and npm put in them (inventory).
+set -eu
+
+operation=${1:-}
+[ "$#" -gt 0 ] && shift
+
+# BEGIN inventory emitter (identical in every adapter of this repository; see conformance/)
+# emit_report reads records on stdin and prints one inventory report
+# (docs/adr-inventory.md in webong/ext). Fields are separated by a tab;
+# lists inside a field (attributes, programs) by the unit separator \037.
+#   S id kind location state reason observed_at   a scope
+#   I scope id kind package version source requested attributes programs
+#   P scope                                       the scan missed something
+# attributes are key=value; the values true and false become JSON booleans.
+# It enforces the contract's bounds: anything over one is left out and its
+# scope becomes partial. A record with an empty or over-long field, or a
+# control character, is left out the same way.
+emit_report() {
+  LC_ALL=C awk -F '\t' '
+    function ok(v) { return v != "" && length(v) <= 1024 && v !~ /[\001-\037\177]/ }
+    function q(v) { gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\"" }
+    function miss(s) { if (s in state && state[s] == "complete") state[s] = "partial" }
+    $1 == "S" {
+      if (nscopes >= 64 || !ok($2) || ($2 in state)) next
+      if ($4 != "" && (length($4) > 1024 || $4 ~ /[\001-\037\177]/)) $4 = ""
+      order[++nscopes] = $2; kind[$2] = $3; loc[$2] = $4; state[$2] = $5; reason[$2] = $6; at[$2] = $7
+      next
+    }
+    $1 == "P" { miss($2); next }
+    $1 == "I" {
+      s = $2
+      if (!(s in state) || (state[s] != "complete" && state[s] != "partial")) next
+      if (!ok($3) || !ok($4) || !ok($5) || ($6 != "" && !ok($6)) || ($7 != "" && !ok($7)) || NF > 10) { miss(s); next }
+      if ((s SUBSEP $3) in seen) next
+      if (ninst >= 20000) { miss(s); next }
+      r = "{\"id\":" q($3) ",\"scope\":" q(s) ",\"kind\":" q($4) ",\"package\":" q($5)
+      if ($6 != "") r = r ",\"version\":" q($6)
+      if ($7 != "" || $8 == "true" || $8 == "false") {
+        p = ""
+        if ($7 != "") p = "\"source\":" q($7)
+        if ($8 == "true" || $8 == "false") p = p (p == "" ? "" : ",") "\"requested\":" $8
+        r = r ",\"provenance\":{" p "}"
+      }
+      if ($10 != "") {
+        n = split($10, list, "\037"); ps = ""; np = 0; delete given
+        for (i = 1; i <= n; i++) {
+          v = list[i]
+          if (v == "" || (v in given)) continue
+          if (!ok(v) || substr(v, 1, 1) != "/") { miss(s); continue }
+          if (np >= 256) { miss(s); break }
+          given[v] = 1; np++; ps = ps (ps == "" ? "" : ",") q(v)
+        }
+        if (ps != "") r = r ",\"programs\":[" ps "]"
+      }
+      if ($9 != "") {
+        n = split($9, list, "\037"); as = ""; delete given
+        for (i = 1; i <= n; i++) {
+          e = index(list[i], "="); if (e < 2) continue
+          k = substr(list[i], 1, e - 1); v = substr(list[i], e + 1)
+          if (!ok(k) || (k in given) || length(v) > 1024 || v ~ /[\001-\037\177]/) continue
+          given[k] = 1
+          as = as (as == "" ? "" : ",") q(k) ":" (v == "true" || v == "false" ? v : q(v))
+        }
+        if (as != "") r = r ",\"attributes\":{" as "}"
+      }
+      r = r "}"
+      if (bytes + length(r) > 3900000) { miss(s); next }
+      seen[s SUBSEP $3] = 1; out[++ninst] = r; bytes += length(r) + 1
+      next
+    }
+    END {
+      printf "{\"version\":1,\"scopes\":["
+      for (i = 1; i <= nscopes; i++) {
+        s = order[i]
+        printf "%s{\"id\":%s,\"kind\":%s", (i > 1 ? "," : ""), q(s), q(kind[s])
+        if (loc[s] != "") printf ",\"location\":%s", q(loc[s])
+        printf ",\"coverage\":{\"state\":%s", q(state[s])
+        if (reason[s] != "") printf ",\"reason\":%s", q(reason[s])
+        printf "},\"observed_at\":%s}", q(at[s])
+      }
+      printf "],\"installations\":["
+      for (i = 1; i <= ninst; i++) printf "%s%s", (i > 1 ? "," : ""), out[i]
+      printf "],\"instances\":[]}\n"
+    }'
+}
+
+# us is the unit separator that joins the items of a list field.
+us=$(printf '\037')
+
+# now prints the time of an observation, in RFC 3339.
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# coverage_of DIR prints the coverage state and reason of a scope rooted at
+# DIR, separated by a tab, and fails when DIR does not exist.
+coverage_of() {
+  if [ ! -e "$1" ]; then return 1; fi
+  if readable "$1"; then printf 'complete\t'; else printf 'permission-denied\tpermission'; fi
+}
+readable() { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
+# late succeeds once the scan has run for 25 seconds, short of the contract's
+# 30: a scan stops there and marks what it did not finish partial.
+started=$(date +%s)
+late() { [ $(( $(date +%s) - started )) -ge 25 ]; }
+# END inventory emitter
+
+nvm_dir() {
+  dir=${NVM_DIR:-$HOME/.nvm}
+  [ -d "$dir/versions/node" ] || [ -s "$dir/nvm.sh" ] || return 1
+  printf '%s\n' "$dir"
+}
+
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# programs NAME...: every executable called NAME in a Node.js version nvm
+# installed, where the declarative adapter used to have CTX look.
+programs() {
+  printf '{"version":1,"programs":['
+  separator=
+  if dir=$(nvm_dir); then
+    for bin in "$dir"/versions/node/*/bin; do
+      [ -d "$bin" ] || continue
+      node=${bin%/bin}; node=${node##*/}; node=${node#v}
+      for name in "$@"; do
+        case "$name" in ''|*[!A-Za-z0-9._+-]*) continue ;; esac
+        path=$bin/$name
+        [ -f "$path" ] && [ -x "$path" ] || continue
+        version=
+        if [ "$name" = node ]; then version=$node; fi
+        printf '%s{"name":"%s","path":"%s","version":"%s","attributes":{"node":"%s"}}' \
+          "$separator" "$(json_escape "$name")" "$(json_escape "$path")" "$(json_escape "$version")" "$(json_escape "$node")"
+        separator=,
+      done
+    done
+  fi
+  printf ']}\n'
+}
+
+# inventory: the nvm directory is a user scope listing the Node.js versions in
+# it (node/<version>); each version's global npm packages are a scope of their
+# own, lib/node_modules. Neither nvm nor npm runs.
+inventory() {
+  {
+    if ! dir=$(nvm_dir); then
+      printf 'S\tnvm\tuser\t\tunsupported\ttool_missing\t%s\n' "$(now)"
+      exit 0
+    fi
+    default=$(cat "$dir/alias/default" 2>/dev/null || true)
+    default=${default#v}
+    versions=$dir/versions/node
+    if [ -e "$versions" ] && ! readable "$versions"; then
+      printf 'S\t%s\tuser\t%s\tpermission-denied\tpermission\t%s\n' "$dir" "$dir" "$(now)"
+      exit 0
+    fi
+    printf 'S\t%s\tuser\t%s\tcomplete\t\t%s\n' "$dir" "$dir" "$(now)"
+    for home in "$versions"/*; do
+      [ -d "$home" ] || continue
+      version=${home##*/}; version=${version#v}
+      is_default=false
+      if [ "$version" = "$default" ]; then is_default=true; fi
+      # The version's own programs; links into lib/node_modules belong to the
+      # global package that installed them.
+      programs=; globals=
+      for path in "$home"/bin/*; do
+        [ -f "$path" ] && [ -x "$path" ] || continue
+        if [ -L "$path" ]; then
+          target=$(readlink "$path" 2>/dev/null || true)
+          case "$target" in
+            ../lib/node_modules/*)
+              package=${target#../lib/node_modules/}
+              case "$package" in
+                @*/*/*) rest=${package#*/}; package=${package%%/*}/${rest%%/*} ;;
+                */*) package=${package%%/*} ;;
+              esac
+              globals="$globals$package$us$path
+"
+              continue ;;
+          esac
+        fi
+        programs="$programs$path$us"
+      done
+      printf 'I\t%s\tnode/%s\truntime\tnode\t%s\t\t\tdefault=%s\t%s\n' "$dir" "$version" "$version" "$is_default" "$programs"
+
+      modules=$home/lib/node_modules
+      [ -d "$modules" ] || continue
+      if late; then printf 'P\t%s\n' "$dir"; break; fi
+      scope=$modules
+      if ! readable "$modules"; then
+        printf 'S\t%s\tenvironment\t%s\tpermission-denied\tpermission\t%s\n' "$scope" "$modules" "$(now)"
+        continue
+      fi
+      printf 'S\t%s\tenvironment\t%s\tcomplete\t\t%s\n' "$scope" "$modules" "$(now)"
+      for package_dir in "$modules"/* "$modules"/@*/*; do
+        [ -d "$package_dir" ] || continue
+        case "${package_dir##*/}" in .*|@*) continue ;; esac
+        package=${package_dir#"$modules"/}
+        package_programs=$(printf '%s' "$globals" | while IFS= read -r line; do
+          if [ "${line%%"$us"*}" = "$package" ]; then printf '%s%s' "${line#*"$us"}" "$us"; fi
+        done; true)
+        printf 'N\t%s\t%s\t%s\tnode=%s\t%s\n' "$scope" "$package" "$package_dir" "$version" "$package_programs"
+      done
+    done
+  } | LC_ALL=C awk -F '\t' -v OFS='\t' '
+    # The version of a global package, from its package.json: the first
+    # "version" key, which in a published package is the top-level one.
+    function version_of(file,   line, v, text) {
+      v = ""
+      while ((getline line < file) > 0) {
+        if (v == "" && match(line, /"version"[ \t]*:[ \t]*"[^"]*"/)) {
+          v = substr(line, RSTART, RLENGTH); sub(/^"version"[ \t]*:[ \t]*"/, "", v); sub(/"$/, "", v)
+        }
+      }
+      close(file)
+      return v
+    }
+    $1 == "N" {
+      if ((getline probe < ($4 "/package.json")) <= 0) next
+      close($4 "/package.json")
+      print "I", $2, $3, "package", $3, version_of($4 "/package.json"), "", "", $5, $6; next
+    }
+    { print }
+  ' | emit_report
+}
+
+have() { nvm_dir >/dev/null; }
+
+case "$operation" in
+  programs) programs "$@" ;;
+  inventory) inventory ;;
+  validate)
+    selection=${1:-}
+    { [ -z "$selection" ] || [ "$selection" = default ]; } && have || { printf 'nvm: nvm is not installed\n' >&2; exit 1; }
+    ;;
+  doctor)
+    dir=$(nvm_dir) || { printf 'nvm: nvm is not installed\n' >&2; exit 127; }
+    printf 'nvm directory: %s\n' "$dir"
+    ;;
+  run)
+    # nvm is a shell function; nvm-exec loads it and runs a command under the
+    # Node.js version NODE_VERSION or .nvmrc names.
+    if [ "$#" -gt 0 ] && [ "$1" != "--" ]; then shift; fi
+    if [ "${1:-}" = "--" ]; then shift; fi
+    dir=$(nvm_dir) || { printf 'nvm: nvm is not installed\n' >&2; exit 127; }
+    [ -x "$dir/nvm-exec" ] || { printf 'nvm: %s/nvm-exec is missing\n' "$dir" >&2; exit 127; }
+    exec "$dir/nvm-exec" "$@"
+    ;;
+  *) exit 2 ;;
+esac
