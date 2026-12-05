@@ -162,6 +162,7 @@ func TestManifestsDeclareInventory(t *testing.T) {
 					Adapter struct {
 						Role         []string `json:"role"`
 						ProgramRoots string   `json:"program_roots"`
+						Stability    string   `json:"stability"`
 					} `json:"ctx.adapter/v1"`
 				} `json:"metadata"`
 				Contracts []struct {
@@ -188,6 +189,9 @@ func TestManifestsDeclareInventory(t *testing.T) {
 			}
 			if !installer {
 				t.Error("the installer role is missing")
+			}
+			if manifest.Metadata.Adapter.Stability != "stable" {
+				t.Error("a first-class installer declares stability stable")
 			}
 			if manifest.Metadata.Adapter.ProgramRoots != "" {
 				t.Error("an adapter with an executable is not declarative")

@@ -44,7 +44,8 @@
       "selectable": false,
       "role": [
         "installer"
-      ]
+      ],
+      "stability": "stable"
     }
   },
   "kind": "package",
