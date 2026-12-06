@@ -1,0 +1,42 @@
+# Publishes one adapter when a tag ADAPTER-vX.Y.Z is pushed: a GitHub release with
+# a sealed archive per target and the index.json that ext installs from.
+name: release
+
+on:
+  push:
+    tags: ['*-v[0-9]*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      EXT_VERSION: 0.2.0
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install ext
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/ext"
+          gh release download "ext-v$EXT_VERSION" --repo webong/ext --pattern ext-linux-amd64.tar.gz --pattern checksums.txt --dir "$dir"
+          (cd "$dir" && grep ' ext-linux-amd64.tar.gz$' checksums.txt | sha256sum -c - && tar -xzf ext-linux-amd64.tar.gz)
+          echo "EXT=$dir/ext/bin/ext" >> "$GITHUB_ENV"
+      - name: Build the archives and the index
+        run: |
+          tag="$GITHUB_REF_NAME"
+          scripts/release.sh "${tag%-v*}" "${tag##*-v}" dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" dist/* --verify-tag --title "$tag" --notes "Install with:
+
+          \`\`\`sh
+          ext source add ${tag%-v*} https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/index.json
+          ext package install --source ${tag%-v*}
+          ext package trust ${tag%-v*}
+          \`\`\`"
