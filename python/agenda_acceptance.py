@@ -21,6 +21,7 @@ import zipfile
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--ext', required=True)
 p.add_argument('--root', required=True)
+p.add_argument('--action-contract', action='store_true', help='emit the ext.action/v1 intent instead of an example recipe')
 a = p.parse_args()
 root = Path(a.root).resolve()
 root.mkdir(mode=0o700)  # refuse reusing a previously installed fixture
@@ -72,6 +73,10 @@ request = {
     'before': 'absent', 'after': '1.0.0',
     'inputs': [{'path': str(wheel), 'sha256': hashlib.sha256(wheel.read_bytes()).hexdigest()}],
 }
+if a.action_contract:
+    request = {'apiVersion': 'ext.action/v1', 'intent': {
+        'action': 'install', 'scope': str(venv), 'package': 'ext-agenda-acceptance', 'version': '1.0.0',
+        'source': {'path': str(wheel), 'sha256': hashlib.sha256(wheel.read_bytes()).hexdigest()}}}
 request_path = root / 'request.json'
 request_path.write_text(json.dumps(request, indent=2))
 site = subprocess.check_output([str(python), '-I', '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'], text=True).strip()
