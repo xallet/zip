@@ -10,6 +10,11 @@
       "name": "main-windows",
       "path": "ctx-python.ps1",
       "sha256": ""
+    },
+    {
+      "name": "action",
+      "path": "action.py",
+      "sha256": ""
     }
   ],
   "entrypoints": [
@@ -83,6 +88,9 @@
         },
         {
           "name": "doctor"
+        },
+        {
+          "name": "action"
         }
       ]
     }

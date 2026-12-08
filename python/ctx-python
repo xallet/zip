@@ -405,6 +405,7 @@ hint() {
 }
 
 case "$operation" in
+  action) exec "$(real_python </dev/null)" -I -S "$(dirname "$0")/action.py" "$@" ;;
   inventory) installed_inventory ;;
   list)
     inventory | awk -F '\t' 'NF >= 4 && !seen[$1]++ { print $1 }'

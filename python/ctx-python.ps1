@@ -264,6 +264,12 @@ function Find-PythonState($selection) {
 $operation = if ($Arguments.Count) { $Arguments[0] } else { '' }
 $payload = @($Arguments | Select-Object -Skip 1)
 switch ($operation) {
+    'action' {
+        $python = Get-RealPython
+        if (-not $python) { throw 'Python interpreter missing' }
+        & $python -I -S (Join-Path $PSScriptRoot 'action.py') @payload
+        exit $LASTEXITCODE
+    }
     'inventory' { Write-PythonInventory; Write-InventoryReport; exit 0 }
     'list' {
         Get-PythonStates | ForEach-Object { $_.selection }
