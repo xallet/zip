@@ -72,6 +72,9 @@
           "name": "observe"
         },
         {
+          "name": "claims"
+        },
+        {
           "name": "validate"
         },
         {

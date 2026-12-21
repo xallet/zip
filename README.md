@@ -51,6 +51,35 @@ adapter on this machine and compare its report with the installer's own tool
 on built directory trees for bounds, unreadable scopes and missing installers.
 Tests whose tool is not installed are skipped.
 
+## Claims
+
+`android`, `xcode` and `jvm` serve the operation `claims` from ext's
+[resolve ADR](https://github.com/webong/ext/blob/main/docs/adr-resolve.md).
+`ext package claims scan` passes each one the installations every installer's
+inventory recorded, as JSON on stdin. The adapter prints the installations that
+provide a capability, and what a consumer needs in order to use each one there.
+`ext package resolve` then hands a consumer one of them, and changes nothing on
+the machine.
+
+| Adapter | Capability | Claims | Binding |
+| --- | --- | --- | --- |
+| `android` | `android-ndk` | each NDK of its own inventory, at its revision (not a preview) | `ANDROID_NDK_ROOT` |
+| `xcode` | `xcode` | each Xcode application of its own inventory with an `xcodebuild` (not the Command Line Tools) | `DEVELOPER_DIR`, `xcodebuild` |
+| `jvm` | `jdk` | any installer's installation whose programs include a `java` with a `javac` beside it, in a JDK home with a `release` file, at its `JAVA_VERSION` | `JAVA_HOME`, `PATH`, `java`, `javac` |
+
+So Homebrew's keg-only `openjdk@17` is claimed where it is. Nothing is linked,
+`xcode-select` stays as it is, and an NDK is claimed at exactly its revision
+when other NDKs are installed beside it.
+
+The claiming adapters share one reader and report emitter, copied between
+`# BEGIN claims emitter` and `# END claims emitter` in each script and each
+PowerShell script. The reader turns ext's JSON into lines with no JSON tool.
+The emitter enforces the report's bounds: a claim that does not fit is left out
+and the coverage becomes `partial`. `conformance/claims.go` is a copy of the
+ledger's rules for the report. The tests run each adapter on built trees, and
+under PowerShell where `pwsh` is installed. They also pass this machine's real
+inventories on as ext would, and check that every binding works.
+
 ## Development
 
 `go.work` at the root ties the Go modules together:
