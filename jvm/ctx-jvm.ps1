@@ -1,6 +1,82 @@
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
 $ErrorActionPreference = 'Stop'
 
+# BEGIN claims emitter (identical in every claiming adapter of this repository; see conformance/)
+# The claims report (docs/adr-resolve.md in webong/ext). Read-ClaimInstallations
+# returns the inventory installations ext passes on stdin to the claims
+# operation, and Add-Claim enforces the contract's bounds: a claim over one, or
+# with an invalid field, is left out and the coverage becomes partial.
+$script:ClaimsCoverage = [ordered]@{ state = 'complete' }
+$script:ClaimRecords = New-Object System.Collections.Generic.List[object]
+$script:ClaimIds = @{}
+$script:ClaimBytes = 0
+
+function Test-ClaimField([string]$Value) {
+    return [bool]($Value -and [System.Text.Encoding]::UTF8.GetByteCount($Value) -le 1024 -and $Value -notmatch '[\x00-\x1f\x7f]')
+}
+function Test-ClaimPath([string]$Value) { return [bool]((Test-ClaimField $Value) -and $Value -match '^([A-Za-z]:[\\/]|/)') }
+function Set-ClaimsCoverage([string]$State, [string]$Reason) {
+    $coverage = [ordered]@{ state = $State }
+    if ($Reason) { $coverage.reason = $Reason }
+    $script:ClaimsCoverage = $coverage
+}
+function Set-ClaimsPartial { if ($script:ClaimsCoverage.state -eq 'complete') { $script:ClaimsCoverage.state = 'partial' } }
+function Read-ClaimInstallations {
+    $text = [Console]::In.ReadToEnd()
+    if (-not $text -or -not $text.Trim()) { return @() }
+    try { $document = $text | ConvertFrom-Json } catch { Set-ClaimsPartial; return @() }
+    return @($document.installations | Where-Object { $null -ne $_ })
+}
+function Add-Claim([string]$Id, [string]$Installation, [string]$Capability, [string]$Version, [string]$Reported, $Environment, $Path, $Programs, $Attributes) {
+    if (@('complete', 'partial') -notcontains $script:ClaimsCoverage.state -or $script:ClaimIds.ContainsKey($Id)) { return }
+    if (-not (Test-ClaimField $Id) -or -not (Test-ClaimField $Installation) -or $Capability -cnotmatch '^[a-z][a-z0-9-]*$' -or $Capability.Length -gt 128 -or
+        $Version -notmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*$' -or ($Reported -and -not (Test-ClaimField $Reported)) -or
+        $script:ClaimRecords.Count -ge 20000) { Set-ClaimsPartial; return }
+    $variables = [ordered]@{}
+    foreach ($name in @($Environment.Keys)) {
+        $value = [string]$Environment[$name]
+        if ($name -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or -not (Test-ClaimField $value)) { Set-ClaimsPartial; return }
+        $variables[$name] = $value
+    }
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($Path)) {
+        if (-not (Test-ClaimPath $item)) { Set-ClaimsPartial; return }
+        $paths.Add([string]$item)
+    }
+    $tools = [ordered]@{}
+    foreach ($name in @($Programs.Keys)) {
+        $value = [string]$Programs[$name]
+        if ($name -cnotmatch '^[A-Za-z0-9._+-]+$' -or $name -eq '.' -or $name -eq '..' -or -not (Test-ClaimPath $value)) { Set-ClaimsPartial; return }
+        $tools[$name] = $value
+    }
+    $record = [ordered]@{ id = $Id; installation = $Installation; capability = $Capability; version = $Version }
+    if ($Reported) { $record.reported_version = $Reported }
+    $record.binding = [ordered]@{ env = $variables; path = $paths.ToArray(); programs = $tools }
+    if ($Attributes -and $Attributes.Count) {
+        $kept = [ordered]@{}
+        foreach ($name in $Attributes.Keys) {
+            $value = $Attributes[$name]
+            if ($value -is [bool]) { $kept[$name] = $value } elseif (Test-ClaimField ([string]$value)) { $kept[$name] = [string]$value }
+        }
+        if ($kept.Count) { $record.attributes = $kept }
+    }
+    $size = [System.Text.Encoding]::UTF8.GetByteCount(($record | ConvertTo-Json -Compress -Depth 5))
+    if ($script:ClaimBytes + $size -gt 3900000) { Set-ClaimsPartial; return }
+    $script:ClaimBytes += $size + 1
+    $script:ClaimIds[$Id] = $true
+    $script:ClaimRecords.Add($record)
+}
+function Write-ClaimsReport {
+    $report = [ordered]@{
+        version = 1
+        coverage = $script:ClaimsCoverage
+        observed_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        claims = $script:ClaimRecords.ToArray()
+    }
+    $report | ConvertTo-Json -Compress -Depth 8
+}
+# END claims emitter
+
 # Selects one installed JDK or JRE by major version and runs java, javac or jar
 # from it with JAVA_HOME set. User-level installs are searched before system
 # ones so a developer's own choice wins for the same major version.
@@ -46,8 +122,46 @@ function Get-JavaInventory {
     }
 }
 
+# The numeric version a claim carries for a JDK's JAVA_VERSION ("1.8.0_392" is
+# 8.0.392, "17.0.13+11" is 17.0.13), or nothing for an early-access build.
+function Get-ClaimJavaVersion([string]$Reported) {
+    $version = ($Reported -split '\+')[0]
+    if ($version.StartsWith('1.')) { $version = $version.Substring(2).Replace('_', '.') }
+    if ($version -notmatch '^[0-9]+(\.[0-9]+)*$') { return $null }
+    return (($version.Split('.') | ForEach-Object { $_ -replace '^0+(?=[0-9])', '' }) -join '.')
+}
+
+# An installation of any installer whose programs include a java with a javac
+# beside it, in a JDK home with a release file, provides jdk at that JDK's
+# version, bound through JAVA_HOME.
+function Write-JavaClaims {
+    foreach ($item in Read-ClaimInstallations) {
+        $java = @($item.programs) | Where-Object { [string]$_ -match '[\\/]bin[\\/]java(\.exe)?$' } | Select-Object -First 1
+        if (-not $java) { continue }
+        try { $file = Get-Item -LiteralPath $java -Force -ErrorAction Stop } catch { continue }
+        if ($file.LinkType -and $file.PSObject.Methods['ResolveLinkTarget']) {
+            $target = $file.ResolveLinkTarget($true)
+            if ($target) { $file = $target }
+        }
+        $suffix = if ($file.Name -like '*.exe') { '.exe' } else { '' }
+        $jdkHome = Split-Path -Parent (Split-Path -Parent $file.FullName)
+        $bin = Join-Path $jdkHome 'bin'
+        $javac = Join-Path $bin "javac$suffix"
+        $release = Join-Path $jdkHome 'release'
+        if (-not (Test-Path -LiteralPath $javac -PathType Leaf) -or -not (Test-Path -LiteralPath $release -PathType Leaf)) { continue }
+        $reported = ''
+        foreach ($line in Get-Content -LiteralPath $release) {
+            if ($line -match '^JAVA_VERSION="?([^"]*)"?') { $reported = $Matches[1]; break }
+        }
+        $number = Get-ClaimJavaVersion $reported
+        if (-not $number) { continue }
+        Add-Claim ([string]$item.vertex_id) ([string]$item.vertex_id) 'jdk' $number $reported @{ JAVA_HOME = $jdkHome } @($bin) ([ordered]@{ java = (Join-Path $bin "java$suffix"); javac = $javac }) @{ installer = [string]$item.installer }
+    }
+}
+
 $operation = if ($Arguments.Count) { $Arguments[0] } else { '' }
 $payload = @($Arguments | Select-Object -Skip 1)
+if ($operation -eq 'claims') { Write-JavaClaims; Write-ClaimsReport; exit 0 }
 $inventory = @(Get-JavaInventory)
 # The first home wins when several installs share a major version.
 $distinct = @($inventory | Group-Object selection | ForEach-Object { $_.Group[0] })

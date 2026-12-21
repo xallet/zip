@@ -65,6 +65,9 @@
           "name": "inventory"
         },
         {
+          "name": "claims"
+        },
+        {
           "name": "validate"
         },
         {
