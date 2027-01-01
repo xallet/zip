@@ -163,7 +163,7 @@ func TestManifestsDeclareInventory(t *testing.T) {
 						Role         []string `json:"role"`
 						ProgramRoots string   `json:"program_roots"`
 						Stability    string   `json:"stability"`
-					} `json:"ctx.adapter/v1"`
+					} `json:"ext.adapter/v1"`
 				} `json:"metadata"`
 				Contracts []struct {
 					Operations []struct {

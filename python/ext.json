@@ -36,7 +36,7 @@
     }
   ],
   "metadata": {
-    "ctx.adapter/v1": {
+    "ext.adapter/v1": {
       "computer_commands": [
         "python3",
         "python"

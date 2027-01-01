@@ -31,7 +31,7 @@
     }
   ],
   "metadata": {
-    "ctx.adapter/v1": {
+    "ext.adapter/v1": {
       "description": "Xcode and Command Line Tools installer: reports the developer tools and simulator runtimes Apple's tools installed",
       "display_name": "Xcode",
       "role": [

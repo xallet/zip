@@ -31,7 +31,7 @@
     }
   ],
   "metadata": {
-    "ctx.adapter/v1": {
+    "ext.adapter/v1": {
       "description": "Node Version Manager installer: reports the Node.js versions nvm installed and what they hold",
       "display_name": "nvm",
       "role": [
